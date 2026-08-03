@@ -7,6 +7,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\Rule;
 use App\Models\User;
+use App\Services\ActivityLogger;
 use Spatie\Permission\Models\Role;
 
 /**
@@ -23,6 +24,8 @@ use Spatie\Permission\Models\Role;
  */
 class UserController extends Controller
 {
+    public function __construct(private readonly ActivityLogger $activities) {}
+
     /**
      * Guard used across the app for Spatie roles/permissions.
      * Must match RolesAndPermissionsSeeder::GUARD and routes/api.php.
@@ -138,6 +141,8 @@ class UserController extends Controller
                 'role'              => $u->getRoleNames()->first(),
                 'companies'         => $u->companies->map(fn ($c) => ['id' => $c->id, 'name' => $c->name]),
                 'active_company_id' => $u->active_company_id,
+                'is_active'         => (bool) $u->is_active,
+                'last_login_at'     => $u->last_login_at,
                 'created_at'        => $u->created_at,
             ];
         });
@@ -214,10 +219,13 @@ class UserController extends Controller
             'email'             => $validated['email'],
             'password'          => Hash::make($validated['password']),
             'active_company_id' => $validated['company_ids'][0],
+            'is_active'         => true,
         ]);
 
         $user->companies()->attach($validated['company_ids']);
         $user->assignRole(Role::findByName($validated['role'], self::GUARD));
+
+        $this->activities->log($request, 'user.created', "Created user {$user->name}.", $user, [], ['role' => $validated['role'], 'company_ids' => $validated['company_ids']]);
 
         return response()->json([
             'status'  => 'success',
@@ -317,6 +325,9 @@ class UserController extends Controller
             $target->syncRoles([Role::findByName($validated['role'], self::GUARD)]);
         }
 
+        $auditChanges = collect($validated)->except('password')->all();
+        $this->activities->log($request, 'user.updated', "Updated user {$target->name}.", $target, [], $auditChanges);
+
         return response()->json([
             'status'  => 'success',
             'message' => 'User updated successfully',
@@ -325,10 +336,8 @@ class UserController extends Controller
 
     /*
     |--------------------------------------------------------------------------
-    | DELETE USER
+    | DEACTIVATE / REACTIVATE USER
     |--------------------------------------------------------------------------
-    | Route is gated by users.delete (super-admin only per permission matrix),
-    | but hierarchy is still re-checked here as defense in depth.
     */
     public function destroy(Request $request, $id)
     {
@@ -336,37 +345,44 @@ class UserController extends Controller
         $target = User::find($id);
 
         if (!$target) {
-            return response()->json([
-                'status'  => 'error',
-                'message' => 'User not found',
-            ], 404);
+            return response()->json(['status' => 'error', 'message' => 'User not found'], 404);
         }
-
-        // Never allow self-deletion
         if ($actor->id === $target->id) {
-            return response()->json([
-                'status'  => 'error',
-                'message' => 'You cannot delete your own account.',
-            ], 403);
+            return response()->json(['status' => 'error', 'message' => 'You cannot deactivate your own account.'], 403);
         }
-
         if (!$this->canManageUser($actor, $target)) {
-            return response()->json([
-                'status'  => 'error',
-                'message' => 'You are not allowed to delete this user.',
-            ], 403);
+            return response()->json(['status' => 'error', 'message' => 'You are not allowed to deactivate this user.'], 403);
         }
 
-        // Preserve document history: created_by on documents is nullable
-        // with onDelete('set null'), so records survive user deletion.
-        $target->companies()->detach();
-        $target->syncRoles([]);
-        $target->tokens()->delete(); // revoke all their API tokens immediately
-        $target->delete();
+        $target->forceFill(['is_active' => false])->save();
+        $target->tokens()->delete();
+        $this->activities->log($request, 'user.deactivated', "Deactivated user {$target->name}.", $target, ['is_active' => true], ['is_active' => false]);
 
         return response()->json([
-            'status'  => 'success',
-            'message' => 'User deleted successfully',
+            'status' => 'success',
+            'message' => 'User deactivated successfully',
+        ]);
+    }
+
+    public function restore(Request $request, $id)
+    {
+        $actor = $request->user();
+        $target = User::find($id);
+
+        if (!$target) {
+            return response()->json(['status' => 'error', 'message' => 'User not found'], 404);
+        }
+        if (!$this->canManageUser($actor, $target)) {
+            return response()->json(['status' => 'error', 'message' => 'You are not allowed to reactivate this user.'], 403);
+        }
+
+        $target->forceFill(['is_active' => true])->save();
+        $this->activities->log($request, 'user.reactivated', "Reactivated user {$target->name}.", $target, ['is_active' => false], ['is_active' => true]);
+
+        return response()->json([
+            'status' => 'success',
+            'message' => 'User reactivated successfully',
+            'data' => ['id' => $target->id, 'is_active' => true],
         ]);
     }
 }

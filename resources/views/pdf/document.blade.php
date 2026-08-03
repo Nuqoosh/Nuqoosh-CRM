@@ -4,13 +4,6 @@
 <meta charset="utf-8">
 <style>
 
-/* ── Arabic font (used when $language === 'ar') ───────────────────────── */
-@font-face {
-    font-family: 'Cairo';
-    src: url('{{ public_path("fonts/Cairo-Regular.ttf") }}');
-    font-weight: normal;
-}
-
 @page {
     size: A4;
     margin: 155px 50px 105px 50px;
@@ -21,7 +14,7 @@
 }
 
 body {
-    font-family: {{ $language === 'ar' ? "'Cairo'" : 'DejaVu Sans' }}, sans-serif;
+    font-family: 'DejaVu Sans', sans-serif;
     font-size: 12px;
     line-height: 1.8;
     color: #2d2d2d;

@@ -2,124 +2,94 @@
 
 namespace App\Http\Controllers\Api;
 
-use App\Http\Controllers\Controller;
+use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\RateLimiter;
-use App\Models\User;
-use Illuminate\Validation\ValidationException;
 
-/**
- * Class AuthController
- * @package App\Http\Controllers\Api
- *
- * Handles user authentication (login, logout, registration)
- */
-class AuthController extends Controller
+class AuthController extends ApiController
 {
-    /**
-     * Authenticate user and generate API token
-     *
-     * @param Request $request
-     * @return \Illuminate\Http\JsonResponse
-     *
-     * @throws ValidationException
-     */
     public function login(Request $request)
     {
-        // Validate incoming request
-        $request->validate([
-            'email'    => 'required|email|max:255',
-            'password' => 'required|string|min:6'
+        $validated = $request->validate([
+            'email' => ['required', 'email', 'max:255'],
+            'password' => ['required', 'string', 'min:8'],
+            'device_name' => ['nullable', 'string', 'max:100'],
         ]);
 
-        // Rate limiting (prevent brute force)
-        // Keyed on ip+email so one attacker can't lock out a whole office
-        // behind shared NAT, and rotating IPs alone doesn't reset the counter
-        // for a targeted account.
-        $key = 'login-attempts:' . $request->ip() . '|' . strtolower((string) $request->input('email'));
+        $key = 'login:' . strtolower($validated['email']) . '|' . $request->ip();
         if (RateLimiter::tooManyAttempts($key, 5)) {
-            return response()->json([
-                'message' => 'Too many login attempts. Please try again in ' .
-                            RateLimiter::availableIn($key) . ' seconds.'
-            ], 429);
+            return $this->failure(
+                'Too many login attempts. Try again in ' . RateLimiter::availableIn($key) . ' seconds.',
+                429,
+            );
         }
 
-        // Find user by email
-        $user = User::where('email', $request->email)->first();
-
-        // Verify credentials
-        if (!$user || !Hash::check($request->password, $user->password)) {
-            RateLimiter::hit($key);
-            return response()->json([
-                'message' => 'Invalid credentials. Please check your email and password.'
-            ], 401);
+        $user = User::where('email', $validated['email'])->first();
+        if (!$user || !Hash::check($validated['password'], $user->password)) {
+            RateLimiter::hit($key, 60);
+            return $this->failure('Invalid email or password.', 401);
         }
 
-        // Reset rate limiter on successful login
+        if (!$user->is_active) {
+            return $this->failure('Your account is inactive. Contact an administrator.', 403);
+        }
+
         RateLimiter::clear($key);
+        $user->forceFill(['last_login_at' => now()])->save();
+        $user->load(['companies' => fn ($q) => $q->where('companies.is_active', true)]);
 
-        // Revoke existing tokens (optional: single device only)
-        // $user->tokens()->delete();
+        if ($user->active_company_id && !$user->belongsToCompany((int) $user->active_company_id)) {
+            $user->forceFill(['active_company_id' => null])->save();
+        }
 
-        // Create new token
-        $token = $user->createToken('crm-token')->plainTextToken;
+        $token = $user->createToken($validated['device_name'] ?? 'crm-web')->plainTextToken;
 
-        // Load user relationships
-        $user->load('companies');
-
-        return response()->json([
-            'status'      => 'success',
-            'message'     => 'Login successful',
-            'token'       => $token,
-            'token_type'  => 'Bearer',
-            'user'        => [
-                'id'                => $user->id,
-                'name'              => $user->name,
-                'email'             => $user->email,
-                'active_company_id' => $user->active_company_id
-            ],
-            'roles'       => $user->getRoleNames(),
-            // Added: frontend stores this on login so it can gate UI without
-            // a separate /me call. Matches what me() already returns.
-            'permissions' => $user->getAllPermissions()->pluck('name'),
-            'companies'   => $user->companies ?? []
-        ]);
+        return $this->success([
+            'token' => $token,
+            'token_type' => 'Bearer',
+            'user' => $this->serializeUser($user),
+            'roles' => $user->getRoleNames()->values(),
+            'permissions' => $user->getAllPermissions()->pluck('name')->values(),
+            'companies' => $user->companies,
+            'active_company_id' => $user->active_company_id,
+        ], 'Login successful.');
     }
 
-    /**
-     * Logout user and revoke token
-     *
-     * @param Request $request
-     * @return \Illuminate\Http\JsonResponse
-     */
-    public function logout(Request $request)
-    {
-        // Revoke current access token
-        $request->user()->currentAccessToken()->delete();
-
-        return response()->json([
-            'status'  => 'success',
-            'message' => 'Logged out successfully'
-        ]);
-    }
-
-    /**
-     * Get authenticated user details
-     *
-     * @param Request $request
-     * @return \Illuminate\Http\JsonResponse
-     */
     public function me(Request $request)
     {
-        $user = $request->user();
-        $user->load('companies');
+        $user = $request->user()->load('companies');
 
-        return response()->json([
-            'user'        => $user,
-            'roles'       => $user->getRoleNames(),
-            'companies'   => $user->companies,
-            'permissions' => $user->getAllPermissions()->pluck('name')
-        ]);
+        return $this->success([
+            'user' => $this->serializeUser($user),
+            'roles' => $user->getRoleNames()->values(),
+            'permissions' => $user->getAllPermissions()->pluck('name')->values(),
+            'companies' => $user->companies,
+            'active_company_id' => $user->active_company_id,
+        ], 'Authenticated user retrieved.');
+    }
+
+    public function logout(Request $request)
+    {
+        $request->user()->currentAccessToken()?->delete();
+        return $this->success(null, 'Logged out successfully.');
+    }
+
+    public function logoutAll(Request $request)
+    {
+        $request->user()->tokens()->delete();
+        return $this->success(null, 'All sessions have been logged out.');
+    }
+
+    private function serializeUser(User $user): array
+    {
+        return [
+            'id' => $user->id,
+            'name' => $user->name,
+            'email' => $user->email,
+            'is_active' => $user->is_active,
+            'active_company_id' => $user->active_company_id,
+            'last_login_at' => $user->last_login_at,
+        ];
     }
 }

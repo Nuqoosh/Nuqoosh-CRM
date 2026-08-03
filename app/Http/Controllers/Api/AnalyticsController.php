@@ -2,102 +2,72 @@
 
 namespace App\Http\Controllers\Api;
 
-use App\Http\Controllers\Controller;
-use Illuminate\Http\Request;
-use App\Models\Document;
 use App\Models\Client;
+use App\Models\Document;
+use App\Models\DocumentTemplate;
+use App\Models\Task;
 use Carbon\Carbon;
-use Illuminate\Support\Facades\DB;
+use Illuminate\Http\Request;
 
-/**
- * Class AnalyticsController
- * @package App\Http\Controllers\Api
- *
- * Provides dashboard analytics for the active company:
- * revenue by month, top clients, and document generation trends.
- */
-class AnalyticsController extends Controller
+class AnalyticsController extends ApiController
 {
     public function index(Request $request)
     {
-        $companyId = $request->user()->active_company_id;
+        $companyId = (int) $request->user()->active_company_id;
+        $from = now()->subMonths(5)->startOfMonth();
 
-        if (!$companyId) {
-            return response()->json(['message' => 'No active company selected'], 400);
-        }
+        $documents = Document::forCompany($companyId)
+            ->where('created_at', '>=', $from)
+            ->with('client:id,name')
+            ->get(['id', 'client_id', 'amount', 'status', 'created_at']);
 
-        return response()->json([
-            'revenue_by_month'   => $this->revenueByMonth($companyId),
-            'top_clients'        => $this->topClients($companyId),
-            'documents_by_month' => $this->documentsByMonth($companyId),
-        ]);
-    }
+        $months = collect(range(5, 0))->map(fn ($i) => now()->subMonths($i)->format('Y-m'));
+        $monthly = $documents->groupBy(fn ($document) => $document->created_at->format('Y-m'));
 
-    /**
-     * Total revenue (sum of amount) grouped by month, for the last 6 months.
-     */
-    private function revenueByMonth(int $companyId): array
-    {
-        $months = collect(range(5, 0))->map(function ($i) {
-            return Carbon::now()->subMonths($i)->format('Y-m');
-        });
+        $revenueByMonth = $months->map(fn ($month) => [
+            'month' => Carbon::createFromFormat('Y-m', $month)->format('M Y'),
+            'revenue' => (float) $monthly->get($month, collect())->sum('amount'),
+        ])->values();
 
-        $rows = Document::where('company_id', $companyId)
-            ->where('created_at', '>=', Carbon::now()->subMonths(5)->startOfMonth())
-            ->selectRaw("DATE_FORMAT(created_at, '%Y-%m') as month, SUM(amount) as total")
-            ->groupBy('month')
-            ->pluck('total', 'month');
+        $documentsByMonth = $months->map(fn ($month) => [
+            'month' => Carbon::createFromFormat('Y-m', $month)->format('M Y'),
+            'count' => $monthly->get($month, collect())->count(),
+        ])->values();
 
-        return $months->map(function ($month) use ($rows) {
-            return [
-                'month' => Carbon::createFromFormat('Y-m', $month)->format('M Y'),
-                'revenue' => (float) ($rows[$month] ?? 0),
-            ];
-        })->values()->all();
-    }
+        $topClients = $documents->groupBy('client_id')
+            ->map(fn ($rows) => [
+                'client_name' => $rows->first()?->client?->name ?? 'Unknown client',
+                'document_count' => $rows->count(),
+                'total_amount' => (float) $rows->sum('amount'),
+            ])
+            ->sortByDesc('document_count')
+            ->take(5)
+            ->values();
 
-    /**
-     * Top 5 clients by number of documents generated.
-     */
-    private function topClients(int $companyId): array
-    {
-        return Document::where('documents.company_id', $companyId)
-            ->join('clients', 'clients.id', '=', 'documents.client_id')
-            ->selectRaw('clients.name as client_name, COUNT(documents.id) as document_count, SUM(documents.amount) as total_amount')
-            ->groupBy('clients.id', 'clients.name')
-            ->orderByDesc('document_count')
-            ->limit(5)
-            ->get()
-            ->map(function ($row) {
-                return [
-                    'client_name'    => $row->client_name,
-                    'document_count' => (int) $row->document_count,
-                    'total_amount'   => (float) $row->total_amount,
-                ];
-            })
-            ->all();
-    }
+        $summary = [
+            'clients_total' => Client::forCompany($companyId)->count(),
+            'clients_active' => Client::forCompany($companyId)->where('status', 'active')->count(),
+            'templates_total' => DocumentTemplate::forCompany($companyId)->count(),
+            'documents_total' => Document::forCompany($companyId)->count(),
+            'documents_approved' => Document::forCompany($companyId)->where('status', Document::STATUS_APPROVED)->count(),
+            'tasks_open' => Task::where('company_id', $companyId)->where('status', '!=', Task::STATUS_COMPLETED)->count(),
+            'tasks_overdue' => Task::where('company_id', $companyId)->where('status', '!=', Task::STATUS_COMPLETED)->whereDate('due_date', '<', today())->count(),
+            'revenue_total' => (float) Document::forCompany($companyId)->sum('amount'),
+        ];
 
-    /**
-     * Number of documents generated per month, for the last 6 months.
-     */
-    private function documentsByMonth(int $companyId): array
-    {
-        $months = collect(range(5, 0))->map(function ($i) {
-            return Carbon::now()->subMonths($i)->format('Y-m');
-        });
-
-        $rows = Document::where('company_id', $companyId)
-            ->where('created_at', '>=', Carbon::now()->subMonths(5)->startOfMonth())
-            ->selectRaw("DATE_FORMAT(created_at, '%Y-%m') as month, COUNT(*) as total")
-            ->groupBy('month')
-            ->pluck('total', 'month');
-
-        return $months->map(function ($month) use ($rows) {
-            return [
-                'month' => Carbon::createFromFormat('Y-m', $month)->format('M Y'),
-                'count' => (int) ($rows[$month] ?? 0),
-            ];
-        })->values()->all();
+        return $this->success([
+            'summary' => $summary,
+            'revenue_by_month' => $revenueByMonth,
+            'documents_by_month' => $documentsByMonth,
+            'top_clients' => $topClients,
+            'recent_documents' => Document::forCompany($companyId)
+                ->with(['client:id,name', 'template:id,name'])
+                ->latest()->limit(6)->get(),
+            'upcoming_tasks' => Task::where('company_id', $companyId)
+                ->with('assignee:id,name')
+                ->where('status', '!=', Task::STATUS_COMPLETED)
+                ->orderByRaw('CASE WHEN due_date IS NULL THEN 1 ELSE 0 END')
+                ->orderBy('due_date')->limit(6)->get(),
+        ], 'Dashboard analytics retrieved successfully.');
     }
 }

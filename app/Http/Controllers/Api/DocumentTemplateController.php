@@ -2,292 +2,208 @@
 
 namespace App\Http\Controllers\Api;
 
-use App\Http\Controllers\Controller;
-use Illuminate\Http\Request;
 use App\Models\DocumentTemplate;
-use App\Models\Client;
-use App\Models\Company;
-use Barryvdh\DomPDF\Facade\Pdf;
-use Carbon\Carbon;
-use Illuminate\Support\Facades\Gate;
+use App\Models\DocumentTemplateVersion;
+use App\Services\ActivityLogger;
+use Illuminate\Http\Request;
+use Illuminate\Validation\Rule;
 
-class DocumentTemplateController extends Controller
+class DocumentTemplateController extends ApiController
 {
-    /*
-    |--------------------------------------------------------------------------
-    | LIST TEMPLATES
-    | GET /api/document-templates
-    |--------------------------------------------------------------------------
-    */
+    public function __construct(private readonly ActivityLogger $activities) {}
+
     public function index(Request $request)
     {
-        $companyId = $request->user()->active_company_id;
+        $companyId = (int) $request->user()->active_company_id;
+        $perPage = min(max((int) $request->integer('per_page', 20), 5), 100);
 
-        $query = DocumentTemplate::where('company_id', $companyId);
+        $query = DocumentTemplate::query()
+            ->forCompany($companyId)
+            ->withCount('documents')
+            ->when($request->filled('category'), fn ($q) => $q->where('category', $request->string('category')))
+            ->when($request->filled('sub_category'), fn ($q) => $q->where('sub_category', $request->string('sub_category')))
+            ->when($request->filled('status'), fn ($q) => $q->where('status', $request->string('status')))
+            ->when($request->filled('search'), function ($q) use ($request) {
+                $search = $request->string('search')->trim()->toString();
+                $q->where(function ($inner) use ($search) {
+                    $inner->where('name', 'like', "%{$search}%")
+                        ->orWhere('category', 'like', "%{$search}%")
+                        ->orWhere('sub_category', 'like', "%{$search}%");
+                });
+            })
+            ->when($request->boolean('archived'), fn ($q) => $q->onlyTrashed())
+            ->orderBy('name');
 
-        if ($request->filled('category')) {
-            $query->where('category', $request->category);
-        }
-
-        if ($request->filled('sub_category')) {
-            $query->where('sub_category', $request->sub_category);
-        }
-
-        if ($request->filled('search')) {
-            $query->where('name', 'like', '%' . $request->search . '%');
-        }
-
-        $templates = $query->orderBy('name')->get();
-
-        // Return direct array — frontend expects this
-        return response()->json($templates);
+        return $this->paginated($query->paginate($perPage), 'Templates retrieved successfully.');
     }
 
-    /*
-    |--------------------------------------------------------------------------
-    | CREATE TEMPLATE
-    | POST /api/document-templates  (admin only — enforced in routes)
-    |--------------------------------------------------------------------------
-    */
-    public function store(Request $request)
-    {
-        $companyId = $request->user()->active_company_id;
-
-        $validated = $request->validate([
-            'name'         => 'required|string|max:255',
-            'type'         => 'required|string|max:100',
-            'content'      => 'required|string',
-            'category'     => 'nullable|string|max:100',
-            'sub_category' => 'nullable|string|max:100',
-        ]);
-
-        // Duplicate name check within company
-        $exists = DocumentTemplate::where('company_id', $companyId)
-            ->where('name', $validated['name'])
-            ->exists();
-
-        if ($exists) {
-            return response()->json([
-                'status'  => 'error',
-                'message' => 'A template with this name already exists'
-            ], 422);
-        }
-
-        $template = DocumentTemplate::create(array_merge($validated, [
-            'company_id' => $companyId,
-        ]));
-
-        return response()->json([
-            'status'  => 'success',
-            'message' => 'Template created successfully',
-            'data'    => $template
-        ], 201);
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | SINGLE TEMPLATE
-    | GET /api/document-templates/{id}
-    |--------------------------------------------------------------------------
-    */
-    public function show(Request $request, $id)
-    {
-        $companyId = $request->user()->active_company_id;
-
-        $template = DocumentTemplate::where('id', $id)
-            ->where('company_id', $companyId)
-            ->first();
-
-        if (!$template) {
-            return response()->json([
-                'status'  => 'error',
-                'message' => 'Template not found'
-            ], 404);
-        }
-
-        return response()->json([
-            'status' => 'success',
-            'data'   => $template
-        ]);
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | UPDATE TEMPLATE
-    | PUT /api/document-templates/{id}  (admin only)
-    |--------------------------------------------------------------------------
-    */
-    public function update(Request $request, $id)
-    {
-        $companyId = $request->user()->active_company_id;
-
-        $template = DocumentTemplate::where('id', $id)
-            ->where('company_id', $companyId)
-            ->first();
-
-        if (!$template) {
-            return response()->json([
-                'status'  => 'error',
-                'message' => 'Template not found'
-            ], 404);
-        }
-
-        $validated = $request->validate([
-            'name'         => 'sometimes|required|string|max:255',
-            'type'         => 'sometimes|required|string|max:100',
-            'content'      => 'sometimes|required|string',
-            'category'     => 'nullable|string|max:100',
-            'sub_category' => 'nullable|string|max:100',
-        ]);
-
-        $template->update($validated);
-
-        return response()->json([
-            'status'  => 'success',
-            'message' => 'Template updated successfully',
-            'data'    => $template
-        ]);
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | DELETE TEMPLATE
-    | DELETE /api/document-templates/{id}  (admin only)
-    |--------------------------------------------------------------------------
-    */
-    public function destroy(Request $request, $id)
-    {
-        $companyId = $request->user()->active_company_id;
-
-        $template = DocumentTemplate::where('id', $id)
-            ->where('company_id', $companyId)
-            ->first();
-
-        if (!$template) {
-            return response()->json([
-                'status'  => 'error',
-                'message' => 'Template not found'
-            ], 404);
-        }
-
-        // Prevent delete if used in documents
-        if ($template->documents()->count() > 0) {
-            return response()->json([
-                'status'  => 'error',
-                'message' => 'Cannot delete template used in existing documents.'
-            ], 422);
-        }
-
-        $template->delete();
-
-        return response()->json([
-            'status'  => 'success',
-            'message' => 'Template deleted successfully'
-        ]);
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | CATEGORIES LIST
-    | GET /api/document-template-categories
-    |--------------------------------------------------------------------------
-    */
     public function categories(Request $request)
     {
-        $companyId = $request->user()->active_company_id;
-
-        $categories = DocumentTemplate::where('company_id', $companyId)
+        $companyId = (int) $request->user()->active_company_id;
+        $rows = DocumentTemplate::forCompany($companyId)
             ->whereNotNull('category')
-            ->distinct()
-            ->pluck('category');
+            ->select(['category', 'sub_category'])
+            ->orderBy('category')
+            ->get()
+            ->groupBy('category')
+            ->map(fn ($items, $category) => [
+                'category' => $category,
+                'sub_categories' => $items->pluck('sub_category')->filter()->unique()->values(),
+            ])->values();
 
-        return response()->json([
-            'status' => 'success',
-            'data'   => $categories
-        ]);
+        return $this->success($rows, 'Template categories retrieved successfully.');
     }
 
-    /*
-    |--------------------------------------------------------------------------
-    | GENERATE FROM TEMPLATE
-    | POST /api/document-templates/{id}/generate
-    |--------------------------------------------------------------------------
-    */
-    public function generate(Request $request, $id)
+    public function store(Request $request)
     {
-        $request->validate([
-            'client_id'     => 'required|exists:clients,id',
-            'price'         => 'nullable|numeric',
-            'contract_date' => 'nullable|string',
-            'delivery_date' => 'nullable|string',
+        $companyId = (int) $request->user()->active_company_id;
+        $validated = $this->validateTemplate($request, $companyId);
+        $validated['content'] = $this->sanitizeHtml($validated['content']);
+        $validated['status'] = $validated['status'] ?? 'published';
+        $validated['is_active'] = $validated['status'] === 'published';
+        $validated['published_at'] = $validated['status'] === 'published' ? now() : null;
+
+        $template = DocumentTemplate::create([
+            ...$validated,
+            'company_id' => $companyId,
+            'created_by' => $request->user()->id,
+            'version' => 1,
         ]);
 
-        $companyId = $request->user()->active_company_id;
+        $this->recordVersion($template, $request->user()->id);
+        $this->activities->log($request, 'template.created', "Created template {$template->name}.", $template, [], $template->toArray());
+        return $this->success($template, 'Template created successfully.', 201);
+    }
 
-        $template = DocumentTemplate::where('id', $id)
-            ->where('company_id', $companyId)
-            ->firstOrFail();
+    public function show(Request $request, int $id)
+    {
+        $template = DocumentTemplate::withTrashed()
+            ->forCompany((int) $request->user()->active_company_id)
+            ->find($id);
 
-        $client  = Client::where('id', $request->client_id)
-            ->where('company_id', $companyId)
-            ->firstOrFail();
+        return $template
+            ? $this->success($template, 'Template retrieved successfully.')
+            : $this->failure('Template not found.', 404);
+    }
 
-        $company = Company::findOrFail($companyId);
+    public function update(Request $request, int $id)
+    {
+        $companyId = (int) $request->user()->active_company_id;
+        $template = DocumentTemplate::forCompany($companyId)->find($id);
+        if (!$template) return $this->failure('Template not found.', 404);
 
-        // Replace placeholders
-        $placeholders = [
-            '{{client_name}}'   => $client->name,
-            '{{company_name}}'  => $company->name,
-            '{{price}}'         => $request->input('price', 0),
-            '{{contract_date}}' => $request->input('contract_date', Carbon::now()->format('Y-m-d')),
-            '{{delivery_date}}' => $request->input('delivery_date', ''),
-            '{{date}}'          => Carbon::now()->format('d/m/Y'),
-        ];
+        $validated = $this->validateTemplate($request, $companyId, $template->id, true);
+        if (isset($validated['content'])) {
+            $validated['content'] = $this->sanitizeHtml($validated['content']);
+        }
+        if (isset($validated['status'])) {
+            $validated['is_active'] = $validated['status'] === 'published';
+            $validated['published_at'] = $validated['status'] === 'published' ? now() : null;
+        }
+        $validated['version'] = $template->version + 1;
 
-        $content = str_replace(
-            array_keys($placeholders),
-            array_values($placeholders),
-            $template->content
+        $old = $template->toArray();
+        $template->update($validated);
+        $this->recordVersion($template->fresh(), $request->user()->id);
+        $this->activities->log($request, 'template.updated', "Updated template {$template->name} to version {$template->version}.", $template, $old, $template->fresh()->toArray());
+
+        return $this->success($template->fresh(), 'Template updated successfully.');
+    }
+
+    public function duplicate(Request $request, int $id)
+    {
+        $companyId = (int) $request->user()->active_company_id;
+        $source = DocumentTemplate::forCompany($companyId)->find($id);
+        if (!$source) return $this->failure('Template not found.', 404);
+
+        $copy = $source->replicate(['created_at', 'updated_at', 'deleted_at']);
+        $copy->name = $source->name . ' - Copy';
+        $copy->created_by = $request->user()->id;
+        $copy->version = 1;
+        $copy->status = 'draft';
+        $copy->is_active = false;
+        $copy->published_at = null;
+        $copy->save();
+        $this->recordVersion($copy, $request->user()->id);
+
+        $this->activities->log($request, 'template.duplicated', "Duplicated template {$source->name}.", $copy);
+        return $this->success($copy, 'Template duplicated successfully.', 201);
+    }
+
+    public function versions(Request $request, int $id)
+    {
+        $template = DocumentTemplate::withTrashed()
+            ->forCompany((int) $request->user()->active_company_id)
+            ->find($id);
+        if (!$template) return $this->failure('Template not found.', 404);
+
+        return $this->success(
+            $template->versions()->with('creator:id,name')->get(),
+            'Template version history retrieved successfully.'
         );
-
-        // Preview mode
-        if ($request->input('preview')) {
-            return response()->json([
-                'status'    => 'success',
-                'generated' => $content
-            ]);
-        }
-
-        // Generate PDF
-        $pdf = Pdf::loadView('pdf.document', [
-            'client'         => $client,
-            'company'        => $company,
-            'logo'           => $this->resolveLogo(strtolower($company->name)),
-            'contractNumber' => 'PREVIEW-' . time(),
-            'clientAddress'  => '',
-            'contractDate'   => $request->input('contract_date', ''),
-            'deliveryDate'   => $request->input('delivery_date', ''),
-            'amount'         => $request->input('price', ''),
-            'content'        => $content,
-            'documentTitle'  => $template->name,
-        ]);
-
-        $pdf->setPaper('A4', 'portrait');
-
-        return $pdf->download('document_' . $template->id . '_' . time() . '.pdf');
     }
 
-    /*
-    |--------------------------------------------------------------------------
-    | PRIVATE: LOGO RESOLVER
-    |--------------------------------------------------------------------------
-    */
-    private function resolveLogo(string $slug): string
+    public function destroy(Request $request, int $id)
     {
-        foreach (['png', 'jpg', 'jpeg'] as $ext) {
-            $path = public_path("logos/{$slug}.{$ext}");
-            if (file_exists($path)) return $path;
-        }
-        return '';
+        $template = DocumentTemplate::forCompany((int) $request->user()->active_company_id)->find($id);
+        if (!$template) return $this->failure('Template not found.', 404);
+
+        $template->update(['status' => 'archived', 'is_active' => false]);
+        $template->delete();
+        $this->activities->log($request, 'template.archived', "Archived template {$template->name}.", $template);
+
+        return $this->success(null, 'Template archived successfully.');
+    }
+
+    public function restore(Request $request, int $id)
+    {
+        $template = DocumentTemplate::onlyTrashed()
+            ->forCompany((int) $request->user()->active_company_id)
+            ->find($id);
+        if (!$template) return $this->failure('Archived template not found.', 404);
+
+        $template->restore();
+        $template->update(['status' => 'draft', 'is_active' => false]);
+        $this->activities->log($request, 'template.restored', "Restored template {$template->name}.", $template);
+
+        return $this->success($template->fresh(), 'Template restored as draft.');
+    }
+
+    private function recordVersion(DocumentTemplate $template, ?int $userId): void
+    {
+        DocumentTemplateVersion::updateOrCreate(
+            ['document_template_id' => $template->id, 'version' => $template->version],
+            [
+                'company_id' => $template->company_id,
+                'name' => $template->name,
+                'type' => $template->type,
+                'category' => $template->category,
+                'sub_category' => $template->sub_category,
+                'content' => $template->content,
+                'status' => $template->status,
+                'created_by' => $userId,
+            ]
+        );
+    }
+
+    private function validateTemplate(Request $request, int $companyId, ?int $ignoreId = null, bool $partial = false): array
+    {
+        $required = $partial ? 'sometimes|required' : 'required';
+        return $request->validate([
+            'name' => [$required, 'string', 'max:255', Rule::unique('document_templates', 'name')->where('company_id', $companyId)->ignore($ignoreId)],
+            'type' => [$required, 'string', 'max:100'],
+            'content' => [$required, 'string', 'max:500000'],
+            'category' => ['nullable', 'string', 'max:100'],
+            'sub_category' => ['nullable', 'string', 'max:100'],
+            'status' => ['nullable', Rule::in(['draft', 'published'])],
+        ]);
+    }
+
+    private function sanitizeHtml(string $html): string
+    {
+        $html = preg_replace('#<(script|iframe|object|embed)[^>]*>.*?</\\1>#is', '', $html) ?? $html;
+        $html = preg_replace('/\\son[a-z]+\\s*=\\s*("[^"]*"|\'[^\']*\'|[^\\s>]+)/i', '', $html) ?? $html;
+        $html = preg_replace('/javascript\\s*:/i', '', $html) ?? $html;
+        return trim($html);
     }
 }

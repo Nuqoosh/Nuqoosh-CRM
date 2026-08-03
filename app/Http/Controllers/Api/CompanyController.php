@@ -2,149 +2,142 @@
 
 namespace App\Http\Controllers\Api;
 
-use App\Http\Controllers\Controller;
-use Illuminate\Http\Request;
 use App\Models\Company;
+use App\Services\ActivityLogger;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 
-/**
- * Class CompanyController
- * @package App\Http\Controllers\Api
- * 
- * Manages companies and user-company relationships
- */
-class CompanyController extends Controller
+class CompanyController extends ApiController
 {
-    /**
-     * Get all companies for the authenticated user
-     * 
-     * @param Request $request
-     * @return \Illuminate\Http\JsonResponse
-     */
+    public function __construct(private readonly ActivityLogger $activities) {}
+
     public function index(Request $request)
     {
-        $user = $request->user();
-        $user->load('companies');
-        
-        return response()->json([
-            'status'    => 'success',
-            'data'      => $user->companies,
-            'active_company_id' => $user->active_company_id
-        ]);
+        $companies = $request->user()->companies()
+            ->where('companies.is_active', true)
+            ->orderBy('companies.name')
+            ->get();
+
+        return $this->success([
+            'companies' => $companies,
+            'active_company_id' => $request->user()->active_company_id,
+        ], 'Companies retrieved successfully.');
     }
 
-    /**
-     * Create a new company and attach to user
-     * 
-     * @param Request $request
-     * @return \Illuminate\Http\JsonResponse
-     */
     public function store(Request $request)
     {
         $validated = $request->validate([
-            'name'  => 'required|string|max:255|unique:companies,name',
-            'email' => 'nullable|email|max:255',
-            'phone' => 'nullable|string|max:50',
-            'address' => 'nullable|string|max:500',
-            'tax_number' => 'nullable|string|max:100',
-            'logo' => 'nullable|image|mimes:png,jpg,jpeg|max:2048'
+            'name' => ['required', 'string', 'max:255', 'unique:companies,name'],
+            'email' => ['nullable', 'email', 'max:255'],
+            'phone' => ['nullable', 'string', 'max:50'],
+            'address' => ['nullable', 'string', 'max:1000'],
+            'country' => ['nullable', 'string', 'max:100'],
+            'tax_number' => ['nullable', 'string', 'max:100'],
+            'website' => ['nullable', 'url', 'max:255'],
+            'currency' => ['nullable', 'string', 'size:3'],
+            'timezone' => ['nullable', 'timezone'],
+            'document_prefix' => ['nullable', 'alpha_dash', 'max:12'],
+            'logo' => ['nullable', 'image', 'mimes:png,jpg,jpeg,webp', 'max:3072'],
         ]);
 
         $user = $request->user();
+        $company = DB::transaction(function () use ($request, $validated, $user) {
+            $data = collect($validated)->except('logo')->all();
+            if ($request->hasFile('logo')) {
+                $data['logo_path'] = $request->file('logo')->store('company-logos', 'public');
+            }
 
-        // Handle logo upload if provided
-        if ($request->hasFile('logo')) {
-            $logoPath = $request->file('logo')->store('logos', 'public');
-            $validated['logo_path'] = $logoPath;
-        }
+            $company = Company::create($data);
+            $user->companies()->attach($company->id, ['role' => 'admin']);
+            if (!$user->active_company_id) {
+                $user->forceFill(['active_company_id' => $company->id])->save();
+            }
+            return $company;
+        });
 
-        // Create company
-        $company = Company::create($validated);
+        $this->activities->log($request, 'company.created', "Created company {$company->name}.", $company, [], $company->toArray(), $company->id);
 
-        // Attach user to company with 'admin' role
-        $user->companies()->attach($company->id, ['role' => 'admin']);
-
-        // Set as active company if user has none
-        if (!$user->active_company_id) {
-            $user->update(['active_company_id' => $company->id]);
-        }
-
-        return response()->json([
-            'status'  => 'success',
-            'message' => 'Company created successfully',
-            'data'    => $company,
-            'active_company_id' => $user->active_company_id
-        ], 201);
+        return $this->success([
+            'company' => $company,
+            'active_company_id' => $user->fresh()->active_company_id,
+        ], 'Company created successfully.', 201);
     }
 
-    /**
-     * Switch active company
-     * 
-     * @param Request $request
-     * @return \Illuminate\Http\JsonResponse
-     */
+    public function show(Request $request, Company $company)
+    {
+        if (!$request->user()->belongsToCompany($company->id)) {
+            return $this->failure('Company not found or access denied.', 404);
+        }
+
+        return $this->success([
+            'company' => $company,
+            'user_role' => $request->user()->getCompanyRole($company->id),
+        ], 'Company retrieved successfully.');
+    }
+
+    public function update(Request $request, Company $company)
+    {
+        if (!$request->user()->belongsToCompany($company->id)) {
+            return $this->failure('Company not found or access denied.', 404);
+        }
+
+        $validated = $request->validate([
+            'name' => ['sometimes', 'required', 'string', 'max:255', Rule::unique('companies', 'name')->ignore($company->id)],
+            'email' => ['nullable', 'email', 'max:255'],
+            'phone' => ['nullable', 'string', 'max:50'],
+            'address' => ['nullable', 'string', 'max:1000'],
+            'country' => ['nullable', 'string', 'max:100'],
+            'tax_number' => ['nullable', 'string', 'max:100'],
+            'website' => ['nullable', 'url', 'max:255'],
+            'currency' => ['nullable', 'string', 'size:3'],
+            'timezone' => ['nullable', 'timezone'],
+            'document_prefix' => ['nullable', 'alpha_dash', 'max:12'],
+            'logo' => ['nullable', 'image', 'mimes:png,jpg,jpeg,webp', 'max:3072'],
+        ]);
+
+        $old = $company->toArray();
+        $data = collect($validated)->except('logo')->all();
+        if ($request->hasFile('logo')) {
+            $data['logo_path'] = $request->file('logo')->store('company-logos', 'public');
+        }
+        $company->update($data);
+        $this->activities->log($request, 'company.updated', "Updated company {$company->name}.", $company, $old, $company->fresh()->toArray(), $company->id);
+
+        return $this->success($company->fresh(), 'Company settings updated successfully.');
+    }
+
     public function select(Request $request)
     {
         $validated = $request->validate([
-            'company_id' => 'required|integer|exists:companies,id'
+            'company_id' => ['required', 'integer', Rule::exists('companies', 'id')->where('is_active', true)],
         ]);
 
         $user = $request->user();
-
-        // Verify user belongs to this company
-        $belongsTo = $user->companies()
-            ->where('companies.id', $validated['company_id'])
-            ->exists();
-
-        if (!$belongsTo) {
-            return response()->json([
-                'status'  => 'error',
-                'message' => 'You do not have access to this company'
-            ], 403);
+        $companyId = (int) $validated['company_id'];
+        if (!$user->belongsToCompany($companyId)) {
+            return $this->failure('You do not have access to this company.', 403);
         }
 
-        $user->update(['active_company_id' => $validated['company_id']]);
+        $user->forceFill(['active_company_id' => $companyId])->save();
+        $company = Company::findOrFail($companyId);
+        $this->activities->log($request, 'company.switched', "Switched active company to {$company->name}.", $company, [], [], $companyId);
 
-        return response()->json([
-            'status'  => 'success',
-            'message' => 'Company selected successfully',
-            'active_company_id' => $user->active_company_id
-        ]);
+        return $this->success([
+            'active_company_id' => $companyId,
+            'company' => $company,
+        ], 'Company selected successfully.');
     }
 
-    /**
-     * Get company details
-     * 
-     * @param Request $request
-     * @param int $id
-     * @return \Illuminate\Http\JsonResponse
-     */
-    public function show(Request $request, $id)
+    public function deactivate(Request $request, Company $company)
     {
-        $user = $request->user();
-        
-        $company = $user->companies()
-            ->where('companies.id', $id)
-            ->first();
-            
-        if (!$company) {
-            return response()->json([
-                'status'  => 'error',
-                'message' => 'Company not found'
-            ], 404);
+        if ($request->user()->active_company_id === $company->id) {
+            return $this->failure('Switch to another company before deactivating this company.', 422);
         }
-        
-        // Get user's role in this company
-        $role = $user->companies()
-            ->where('companies.id', $id)
-            ->first()
-            ->pivot
-            ->role ?? 'user';
-        
-        return response()->json([
-            'status' => 'success',
-            'data'   => $company,
-            'user_role' => $role
-        ]);
+
+        $company->update(['is_active' => false]);
+        $this->activities->log($request, 'company.deactivated', "Deactivated company {$company->name}.", $company, ['is_active' => true], ['is_active' => false], $company->id);
+
+        return $this->success(null, 'Company deactivated successfully.');
     }
 }

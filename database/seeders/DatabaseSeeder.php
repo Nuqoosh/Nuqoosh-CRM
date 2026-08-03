@@ -8,8 +8,10 @@ use App\Models\User;
 use App\Models\Company;
 use App\Models\Client;
 use App\Models\DocumentTemplate;
+use App\Models\DocumentTemplateVersion;
 use App\Models\Document;
 use Spatie\Permission\Models\Role;
+use Illuminate\Support\Str;
 
 class DatabaseSeeder extends Seeder
 {
@@ -20,6 +22,7 @@ class DatabaseSeeder extends Seeder
         // ═══════════════════════════════════════════════════════════════
 
         $this->call(RolesAndPermissionsSeeder::class);
+        $demoPassword = env('CRM_SEED_PASSWORD') ?: Str::password(16);
 
         // ═══════════════════════════════════════════════════════════════
         // 1. CREATE COMPANIES
@@ -56,14 +59,14 @@ class DatabaseSeeder extends Seeder
         $user1 = User::create([
             'name' => 'Admin User',
             'email' => 'admin@example.com',
-            'password' => Hash::make('password'),
+            'password' => Hash::make($demoPassword),
             'active_company_id' => $nuqoosh->id,
         ]);
         
         $user2 = User::create([
             'name' => 'VMC Manager',
             'email' => 'vmc@example.com',
-            'password' => Hash::make('password'),
+            'password' => Hash::make($demoPassword),
             'active_company_id' => $vmc->id,
         ]);
         
@@ -73,9 +76,7 @@ class DatabaseSeeder extends Seeder
 
         // ─────────────────────────────────────────────────────────────
         // Assign roles (requires HasRoles trait on the User model)
-        // Guard is passed explicitly ('web') — Spatie resolves guards from
-        // config/auth.php guard keys ('web', 'api'), NOT from Sanctum's driver
-        // name. 'web' is the standard Spatie+Sanctum pattern.
+        // Roles use the dedicated API guard configured for Sanctum requests.
         // used throughout routes/api.php. Role names are lowercase
         // slugs to match the existing role:admin middleware and
         // User::isAdmin() which already checks hasRole('admin') /
@@ -90,7 +91,7 @@ class DatabaseSeeder extends Seeder
         $hrUser = User::create([
             'name'              => 'HR Manager',
             'email'             => 'hr@example.com',
-            'password'          => Hash::make('password'),
+            'password'          => Hash::make($demoPassword),
             'active_company_id' => $nuqoosh->id,
         ]);
         $hrUser->companies()->attach([$nuqoosh->id, $vmc->id, $hobs->id]);
@@ -99,7 +100,7 @@ class DatabaseSeeder extends Seeder
         $officeUser = User::create([
             'name'              => 'Office Manager',
             'email'             => 'office@example.com',
-            'password'          => Hash::make('password'),
+            'password'          => Hash::make($demoPassword),
             'active_company_id' => $nuqoosh->id,
         ]);
         $officeUser->companies()->attach([$nuqoosh->id, $vmc->id, $hobs->id]);
@@ -108,7 +109,7 @@ class DatabaseSeeder extends Seeder
         $employeeUser = User::create([
             'name'              => 'Employee',
             'email'             => 'employee@example.com',
-            'password'          => Hash::make('password'),
+            'password'          => Hash::make($demoPassword),
             'active_company_id' => $nuqoosh->id,
         ]);
         $employeeUser->companies()->attach([$nuqoosh->id]);
@@ -228,11 +229,28 @@ class DatabaseSeeder extends Seeder
             ]);
         }
         
+        // Ensure seeded templates also have an immutable version-1 snapshot.
+        DocumentTemplate::query()->each(function (DocumentTemplate $template) {
+            DocumentTemplateVersion::firstOrCreate(
+                ['document_template_id' => $template->id, 'version' => $template->version ?? 1],
+                [
+                    'company_id' => $template->company_id,
+                    'name' => $template->name,
+                    'type' => $template->type,
+                    'category' => $template->category,
+                    'sub_category' => $template->sub_category,
+                    'content' => $template->content,
+                    'status' => $template->status ?? 'published',
+                    'created_by' => $template->created_by,
+                ]
+            );
+        });
+
         $this->command->info('✅ Database seeded successfully!');
         $this->command->info('   Companies: 3');
         $this->command->info('   Users: 5');
         $this->command->info('');
-        $this->command->info('   Logins (password for all: password):');
+        $this->command->info('   Demo password for all seeded users: ' . $demoPassword);
         $this->command->info('   admin@example.com    -> super-admin');
         $this->command->info('   vmc@example.com      -> admin');
         $this->command->info('   hr@example.com       -> hr-manager');
