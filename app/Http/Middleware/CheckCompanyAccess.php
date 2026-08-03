@@ -4,44 +4,44 @@ namespace App\Http\Middleware;
 
 use Closure;
 use Illuminate\Http\Request;
+use Symfony\Component\HttpFoundation\Response;
 
-/**
- * Ensures the authenticated user has an active company selected, and that
- * they actually belong to that company. Used on routes that require
- * company-scoped data (clients, templates, documents, etc.).
- */
 class CheckCompanyAccess
 {
-    public function handle(Request $request, Closure $next)
+    public function handle(Request $request, Closure $next): Response
     {
         $user = $request->user();
-
         if (!$user) {
-            return response()->json([
-                'message' => 'Unauthenticated'
-            ], 401);
+            return response()->json($this->payload('Unauthenticated.', 401), 401);
         }
 
-        $companyId = $user->active_company_id;
-
+        $companyId = (int) $user->active_company_id;
         if (!$companyId) {
-            return response()->json([
-                'message' => 'No active company selected'
-            ], 400);
+            return response()->json($this->payload('Select an active company to continue.', 409), 409);
         }
 
-        // Important: confirm the user is actually a member of this company,
-        // not just that active_company_id happens to be set.
-        $belongs = $user->companies()
+        $hasAccess = $user->companies()
             ->where('companies.id', $companyId)
+            ->where('companies.is_active', true)
             ->exists();
 
-        if (!$belongs) {
-            return response()->json([
-                'message' => 'Unauthorized company access'
-            ], 403);
+        if (!$hasAccess) {
+            $user->forceFill(['active_company_id' => null])->save();
+            return response()->json($this->payload('Your active company is unavailable or access has been revoked.', 403), 403);
         }
 
         return $next($request);
+    }
+
+    private function payload(string $message, int $code): array
+    {
+        return [
+            'status' => false,
+            'code' => $code,
+            'message' => $message,
+            'data' => null,
+            'errors' => null,
+            'meta' => (object) [],
+        ];
     }
 }

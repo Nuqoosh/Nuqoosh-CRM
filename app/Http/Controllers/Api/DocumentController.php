@@ -2,234 +2,261 @@
 
 namespace App\Http\Controllers\Api;
 
-use App\Http\Controllers\Controller;
-use Illuminate\Http\Request;
-use App\Models\Document;
-use App\Models\DocumentTemplate;
 use App\Models\Client;
 use App\Models\Company;
+use App\Models\Document;
+use App\Models\DocumentTemplate;
+use App\Services\ActivityLogger;
 use Barryvdh\DomPDF\Facade\Pdf;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
-use Carbon\Carbon;
+use Illuminate\Validation\Rule;
 
-class DocumentController extends Controller
+class DocumentController extends ApiController
 {
-    /*
-    |--------------------------------------------------------------------------
-    | GENERATE DOCUMENT
-    |--------------------------------------------------------------------------
-    | Validates the request, resolves the template/client/company, builds the
-    | auto-generated contract number (per-company prefix logic), replaces
-    | template placeholders, saves the Document row, and renders the PDF.
-    */
-    public function generate(Request $request)
-    {
-        $request->validate([
-            'client_id'       => 'required|exists:clients,id',
-            'template_id'     => 'required|exists:document_templates,id',
-            // price is the display text for the {{price}} placeholder.
-            // Optional now — if absent, it is derived from the numeric amount.
-            'price'           => 'nullable|string|max:50',
-            'contract_number' => 'nullable|string',
-            'client_address'  => 'nullable|string',
-            'contract_date'   => 'nullable|string',
-            'delivery_date'   => 'nullable|string',
-            // amount is the money figure used for analytics — strictly numeric
-            // so garbage like "abc" can no longer silently become null in the DB.
-            'amount'          => 'required|numeric|min:0',
-            'language'        => 'nullable|in:en,ar',
-        ]);
+    public function __construct(private readonly ActivityLogger $activities) {}
 
-        $user      = $request->user();
-        $companyId = $user->active_company_id;
-
-        // ── SECURITY CHECK ──────────────────────────────────────────────────
-        // The user must have an active company, and must actually belong to it.
-        if (!$companyId || !$user->companies()->where('companies.id', $companyId)->exists()) {
-            return response()->json(['message' => 'Unauthorized company access'], 403);
-        }
-
-        $template = DocumentTemplate::where('id', $request->template_id)
-            ->where('company_id', $companyId)
-            ->first();
-
-        $client = Client::where('id', $request->client_id)
-            ->where('company_id', $companyId)
-            ->first();
-
-        $company = Company::find($companyId);
-
-        if (!$template || !$client || !$company) {
-            return response()->json(['message' => 'Invalid data'], 404);
-        }
-
-        // ── LANGUAGE ────────────────────────────────────────────────────────
-        $language = $request->language ?? 'en';
-
-        // ── CONTRACT NUMBER AUTO-GENERATION ─────────────────────────────────
-        // Prefix depends on the active company and, for some companies, the
-        // template's category/sub-category. Add new companies/categories here.
-        $year        = Carbon::now()->year;
-        $companySlug = strtolower(trim($company->name));
-        $category    = strtolower(trim($template->category ?? ''));
-        $subCategory = trim($template->sub_category ?? '');
-
-        if ($companySlug === 'vmc') {
-            // VMC: prefix is driven by category (NDA / MNDA / everything else).
-            $prefix = match ($category) {
-                'nda'   => 'VMC-NDA',
-                'mnda'  => 'VMC-MNDA',
-                default => 'VMC-CON',
-            };
-
-        } elseif ($companySlug === 'nuqoosh') {
-            // Nuqoosh: prefix is driven by the Contract sub-category.
-            $prefix = match ($subCategory) {
-                'Website Only'        => 'NQ-WE',
-                'Website + Branding'  => 'NQ-WB',
-                'Branding Only'       => 'NQ-BR',
-                default               => 'NQ-NDA',
-            };
-
-        } else {
-            // Fallback for any other company: first 4 letters of its name, uppercased.
-            $prefix = strtoupper(substr(preg_replace('/[^a-zA-Z]/', '', $company->name), 0, 4));
-        }
-
-        $count = Document::whereYear('created_at', $year)->count() + 1;
-
-        $generatedContractNumber = $prefix . '-' . $year . '-' . str_pad($count, 3, '0', STR_PAD_LEFT);
-
-        // ── TEMPLATE ENGINE ──────────────────────────────────────────────────
-        // Simple {{placeholder}} substitution against the template's stored HTML.
-        $content = $template->content;
-
-        $placeholders = [
-            '{{client_name}}'     => $client->name,
-            '{{company_name}}'    => $company->name,
-            '{{price}}'           => $request->price ?: number_format((float) $request->amount, 2) . ' AED',
-            '{{contract_number}}' => $generatedContractNumber,
-            '{{client_address}}'  => $request->client_address ?? '',
-            '{{contract_date}}'   => $request->contract_date  ?? '',
-            '{{delivery_date}}'   => $request->delivery_date  ?? '',
-            '{{amount}}'          => number_format((float) $request->amount, 2),
-            '{{currency}}'        => 'AED',
-        ];
-
-        $content = str_replace(array_keys($placeholders), array_values($placeholders), $content);
-
-       // ── SAVE DOCUMENT ────────────────────────────────────────────────────
-    $document = Document::create([
-    'company_id'           => $companyId,
-    'client_id'             => $client->id,
-    'document_template_id' => $template->id,
-    'content'               => $content,
-    'contract_number'       => $generatedContractNumber,
-    'amount'                => (float) $request->amount,
-]);
-
-        // ── LOGO RESOLUTION ──────────────────────────────────────────────────
-        $logo = $this->resolveLogo($companySlug);
-
-        // ── PDF GENERATION ───────────────────────────────────────────────────
-        $pdf = Pdf::loadView('pdf.document', [
-            'client'         => $client,
-            'company'        => $company,
-            'logo'           => $logo,
-            'contractNumber' => $generatedContractNumber,
-            'clientAddress'  => $request->client_address ?? '',
-            'contractDate'   => $request->contract_date  ?? '',
-            'deliveryDate'   => $request->delivery_date  ?? '',
-            'amount'         => $request->amount         ?? '',
-            'content'        => $content,
-            'documentTitle'  => $template->name,
-            'language'       => $language,
-        ]);
-
-        $pdf->setPaper('A4', 'portrait');
-
-        $fileName = 'document_' . $generatedContractNumber . '_' . time() . '.pdf';
-
-        Storage::disk('public')->put($fileName, $pdf->output());
-
-        $document->update(['pdf_path' => $fileName]);
-
-        return response()->json([
-            'message'      => 'Document generated successfully',
-            'document'     => $document,
-            'download_url' => url('storage/' . $fileName),
-        ]);
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | LOGO RESOLUTION (private helper)
-    |--------------------------------------------------------------------------
-    | Looks up /public/logos/{company-slug}.{png|jpg|jpeg} and returns the
-    | first match, or an empty string if no logo file exists.
-    */
-    private function resolveLogo(string $companySlug): string
-    {
-        $extensions = ['png', 'jpg', 'jpeg'];
-
-        foreach ($extensions as $ext) {
-            $path = public_path("logos/{$companySlug}.{$ext}");
-            if (file_exists($path)) {
-                return $path;
-            }
-        }
-
-        return '';
-    }
-
-    /*
-    |--------------------------------------------------------------------------
-    | DOCUMENT LIST
-    |--------------------------------------------------------------------------
-    | Returns all documents belonging to the user's active company.
-    */
     public function index(Request $request)
     {
-        $user      = $request->user();
-        $companyId = $user->active_company_id;
+        $companyId = (int) $request->user()->active_company_id;
+        $perPage = min(max((int) $request->integer('per_page', 15), 5), 100);
 
-        if (!$companyId) {
-            return response()->json(['message' => 'No active company selected'], 400);
-        }
+        $query = Document::query()
+            ->forCompany($companyId)
+            ->with(['client:id,name,email', 'template:id,name,category,sub_category', 'creator:id,name', 'approver:id,name'])
+            ->when(!$request->user()->can('documents.view.company'), fn ($q) => $q->where('created_by', $request->user()->id))
+            ->when($request->filled('status'), fn ($q) => $q->where('status', $request->string('status')))
+            ->when($request->filled('client_id'), fn ($q) => $q->where('client_id', $request->integer('client_id')))
+            ->when($request->filled('search'), function ($q) use ($request) {
+                $search = $request->string('search')->trim()->toString();
+                $q->where(function ($inner) use ($search) {
+                    $inner->where('contract_number', 'like', "%{$search}%")
+                        ->orWhereHas('client', fn ($client) => $client->where('name', 'like', "%{$search}%"))
+                        ->orWhereHas('template', fn ($template) => $template->where('name', 'like', "%{$search}%"));
+                });
+            })
+            ->when($request->boolean('archived'), fn ($q) => $q->onlyTrashed())
+            ->latest();
 
-        return Document::where('company_id', $companyId)
-            ->latest()
-            ->get();
+        return $this->paginated($query->paginate($perPage), 'Documents retrieved successfully.');
     }
 
-    /*
-    |--------------------------------------------------------------------------
-    | DOWNLOAD DOCUMENT
-    |--------------------------------------------------------------------------
-    | Streams the previously generated PDF for a document owned by the
-    | user's active company.
-    */
-    public function download($id, Request $request)
+    public function show(Request $request, int $id)
     {
-        $user      = $request->user();
-        $companyId = $user->active_company_id;
+        $document = $this->findVisibleDocument($request, $id, true);
+        return $document
+            ? $this->success($document->load(['client', 'template', 'creator', 'approver']), 'Document retrieved successfully.')
+            : $this->failure('Document not found.', 404);
+    }
 
-        $document = Document::where('id', $id)
-            ->where('company_id', $companyId)
-            ->first();
+    public function generate(Request $request)
+    {
+        $validated = $request->validate([
+            'client_id' => ['required', 'integer', 'exists:clients,id'],
+            'template_id' => ['required', 'integer', 'exists:document_templates,id'],
+            'amount' => ['required', 'numeric', 'min:0', 'max:9999999999.99'],
+            'price' => ['nullable', 'string', 'max:100'],
+            'client_address' => ['nullable', 'string', 'max:1000'],
+            'contract_date' => ['nullable', 'date'],
+            'delivery_date' => ['nullable', 'date', 'after_or_equal:contract_date'],
+            'language' => ['nullable', Rule::in(['en', 'ar'])],
+            'preview' => ['nullable', 'boolean'],
+        ]);
 
-        if (!$document || !$document->pdf_path) {
-            return response()->json(['message' => 'File not found'], 404);
+        $companyId = (int) $request->user()->active_company_id;
+        $company = Company::findOrFail($companyId);
+        $client = Client::forCompany($companyId)->find($validated['client_id']);
+        $template = DocumentTemplate::forCompany($companyId)->published()->find($validated['template_id']);
+        if (!$client || !$template) {
+            return $this->failure('The selected client or published template is not available in the active company.', 422);
         }
 
-        $fullPath = storage_path('app/public/' . $document->pdf_path);
-
-        // Guard against DB/disk drift: pdf_path set but file deleted from
-        // disk would otherwise throw an exception (500) instead of a clean 404.
-        if (!file_exists($fullPath)) {
-            return response()->json(['message' => 'File not found on server'], 404);
+        if ($request->boolean('preview')) {
+            $contractNumber = $this->nextContractNumber($company, $template);
+            return $this->success([
+                'contract_number' => $contractNumber,
+                'content' => $this->renderDocumentContent($request, $validated, $company, $client, $template, $contractNumber),
+            ], 'Document preview generated successfully.');
         }
 
-        return response()->download($fullPath);
+        // Lock one company row while allocating the sequence. This prevents two
+        // simultaneous requests from receiving the same contract number.
+        $document = DB::transaction(function () use ($request, $validated, $companyId, $client, $template) {
+            $lockedCompany = Company::whereKey($companyId)->lockForUpdate()->firstOrFail();
+            $contractNumber = $this->nextContractNumber($lockedCompany, $template);
+            $content = $this->renderDocumentContent($request, $validated, $lockedCompany, $client, $template, $contractNumber);
+
+            $document = Document::create([
+                'company_id' => $lockedCompany->id,
+                'client_id' => $client->id,
+                'document_template_id' => $template->id,
+                'content' => $content,
+                'contract_number' => $contractNumber,
+                'amount' => $validated['amount'],
+                'created_by' => $request->user()->id,
+                'status' => Document::STATUS_GENERATED,
+            ]);
+
+            $pdf = Pdf::loadView('pdf.document', [
+                'client' => $client,
+                'company' => $lockedCompany,
+                'logo' => $this->resolveLogo($lockedCompany),
+                'contractNumber' => $contractNumber,
+                'clientAddress' => $validated['client_address'] ?? $client->address ?? '',
+                'contractDate' => $validated['contract_date'] ?? now($lockedCompany->timezone)->toDateString(),
+                'deliveryDate' => $validated['delivery_date'] ?? '',
+                'amount' => $validated['amount'],
+                'content' => $content,
+                'documentTitle' => $template->name,
+                'language' => $validated['language'] ?? 'en',
+            ])->setPaper('A4', 'portrait');
+
+            $path = 'documents/' . $lockedCompany->id . '/' . now($lockedCompany->timezone)->format('Y') . '/' . $contractNumber . '.pdf';
+            Storage::disk('public')->put($path, $pdf->output());
+            $document->update(['pdf_path' => $path]);
+
+            return $document;
+        }, 3);
+
+        $this->activities->log($request, 'document.generated', "Generated document {$document->contract_number}.", $document, [], $document->toArray());
+
+        return $this->success($document->load(['client', 'template', 'creator']), 'Document generated successfully.', 201);
+    }
+
+    public function download(Request $request, int $id)
+    {
+        $document = $this->findVisibleDocument($request, $id);
+        if (!$document || !$document->pdf_path || !Storage::disk('public')->exists($document->pdf_path)) {
+            return $this->failure('Document file not found.', 404);
+        }
+
+        $this->activities->log($request, 'document.downloaded', "Downloaded document {$document->contract_number}.", $document);
+        return Storage::disk('public')->download($document->pdf_path, $document->contract_number . '.pdf');
+    }
+
+    public function approve(Request $request, int $id)
+    {
+        $document = Document::forCompany((int) $request->user()->active_company_id)->find($id);
+        if (!$document) return $this->failure('Document not found.', 404);
+        if ($document->status === Document::STATUS_ARCHIVED) return $this->failure('Archived documents cannot be approved.', 422);
+
+        $document->update([
+            'status' => Document::STATUS_APPROVED,
+            'approved_by' => $request->user()->id,
+            'approved_at' => now(),
+        ]);
+        $this->activities->log($request, 'document.approved', "Approved document {$document->contract_number}.", $document);
+
+        return $this->success($document->fresh()->load('approver:id,name'), 'Document approved successfully.');
+    }
+
+    public function destroy(Request $request, int $id)
+    {
+        $document = Document::forCompany((int) $request->user()->active_company_id)->find($id);
+        if (!$document) return $this->failure('Document not found.', 404);
+
+        $document->update(['status' => Document::STATUS_ARCHIVED, 'archived_at' => now()]);
+        $document->delete();
+        $this->activities->log($request, 'document.archived', "Archived document {$document->contract_number}.", $document);
+
+        return $this->success(null, 'Document archived successfully.');
+    }
+
+    public function restore(Request $request, int $id)
+    {
+        $document = Document::onlyTrashed()->forCompany((int) $request->user()->active_company_id)->find($id);
+        if (!$document) return $this->failure('Archived document not found.', 404);
+
+        $document->restore();
+        $document->update(['status' => Document::STATUS_GENERATED, 'archived_at' => null]);
+        $this->activities->log($request, 'document.restored', "Restored document {$document->contract_number}.", $document);
+
+        return $this->success($document->fresh(), 'Document restored successfully.');
+    }
+
+    private function findVisibleDocument(Request $request, int $id, bool $withTrashed = false): ?Document
+    {
+        $query = $withTrashed ? Document::withTrashed() : Document::query();
+        $query->forCompany((int) $request->user()->active_company_id);
+        if (!$request->user()->can('documents.view.company')) {
+            $query->where('created_by', $request->user()->id);
+        }
+        return $query->find($id);
+    }
+
+    private function nextContractNumber(Company $company, DocumentTemplate $template): string
+    {
+        $prefix = $company->document_prefix ?: $this->legacyPrefix($company, $template);
+        $year = now($company->timezone)->year;
+        $next = Document::withTrashed()->where('company_id', $company->id)
+            ->whereYear('created_at', $year)->count() + 1;
+        return strtoupper($prefix) . '-' . $year . '-' . str_pad((string) $next, 4, '0', STR_PAD_LEFT);
+    }
+
+    private function legacyPrefix(Company $company, DocumentTemplate $template): string
+    {
+        $slug = strtolower(trim($company->name));
+        if ($slug === 'vmc') {
+            return match (strtolower((string) $template->category)) {
+                'nda' => 'VMC-NDA', 'mnda' => 'VMC-MNDA', default => 'VMC-CON',
+            };
+        }
+        if ($slug === 'nuqoosh') {
+            return match ((string) $template->sub_category) {
+                'Website Only' => 'NQ-WE', 'Website + Branding' => 'NQ-WB', 'Branding Only' => 'NQ-BR', default => 'NQ-NDA',
+            };
+        }
+        $clean = preg_replace('/[^A-Za-z0-9]/', '', $company->name) ?: 'DOC';
+        return strtoupper(substr($clean, 0, 5));
+    }
+
+    private function renderDocumentContent(
+        Request $request,
+        array $validated,
+        Company $company,
+        Client $client,
+        DocumentTemplate $template,
+        string $contractNumber,
+    ): string {
+        return $this->replacePlaceholders($template->content, [
+            'client_name' => $client->name,
+            'client_email' => $client->email ?? '',
+            'client_phone' => $client->phone ?? '',
+            'client_address' => $validated['client_address'] ?? $client->address ?? '',
+            'company_name' => $company->name,
+            'company_email' => $company->email ?? '',
+            'company_phone' => $company->phone ?? '',
+            'company_address' => $company->address ?? '',
+            'price' => $validated['price'] ?? number_format((float) $validated['amount'], 2) . ' ' . $company->currency,
+            'amount' => number_format((float) $validated['amount'], 2),
+            'currency' => $company->currency,
+            'contract_number' => $contractNumber,
+            'contract_date' => $validated['contract_date'] ?? now($company->timezone)->toDateString(),
+            'delivery_date' => $validated['delivery_date'] ?? '',
+            'date' => now($company->timezone)->format('d/m/Y'),
+            'created_by' => $request->user()->name,
+        ]);
+    }
+
+    private function replacePlaceholders(string $content, array $values): string
+    {
+        $replace = [];
+        foreach ($values as $key => $value) {
+            $replace['{{' . $key . '}}'] = e((string) $value);
+        }
+        return strtr($content, $replace);
+    }
+
+    private function resolveLogo(Company $company): string
+    {
+        if ($company->logo_path && Storage::disk('public')->exists($company->logo_path)) {
+            return Storage::disk('public')->path($company->logo_path);
+        }
+        foreach (['png', 'jpg', 'jpeg', 'webp'] as $ext) {
+            $path = public_path('logos/' . $company->slug . '.' . $ext);
+            if (is_file($path)) return $path;
+        }
+        return '';
     }
 }

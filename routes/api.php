@@ -1,171 +1,84 @@
 <?php
 
-use Illuminate\Support\Facades\Route;
+use App\Http\Controllers\Api\ActivityController;
+use App\Http\Controllers\Api\AnalyticsController;
 use App\Http\Controllers\Api\AuthController;
-use App\Http\Controllers\Api\CompanyController;
 use App\Http\Controllers\Api\ClientController;
+use App\Http\Controllers\Api\CompanyController;
 use App\Http\Controllers\Api\DocumentController;
 use App\Http\Controllers\Api\DocumentTemplateController;
-use App\Http\Controllers\Api\AnalyticsController;
-use App\Http\Controllers\Api\UserController;
+use App\Http\Controllers\Api\SearchController;
 use App\Http\Controllers\Api\TaskController;
+use App\Http\Controllers\Api\UserController;
+use Illuminate\Support\Facades\Route;
 
-/*
-|--------------------------------------------------------------------------
-| TEST ROUTE
-|--------------------------------------------------------------------------
-*/
-Route::get('/test', function () {
-    return response()->json([
-        'message' => 'CRM API is working fine'
-    ]);
-});
+Route::get('/test', fn () => response()->json([
+    'status' => true,
+    'code' => 200,
+    'message' => 'CRM Professional V2 API is working.',
+    'data' => ['version' => '2.0.0'],
+    'errors' => null,
+    'meta' => (object) [],
+]));
 
-/*
-|--------------------------------------------------------------------------
-| AUTH (PUBLIC)
-|--------------------------------------------------------------------------
-*/
-Route::post('/login', [AuthController::class, 'login']);
+Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:10,1');
 
-/*
-|--------------------------------------------------------------------------
-| AUTH (AUTHENTICATED — no active company required)
-|--------------------------------------------------------------------------
-*/
-Route::post('/logout', [AuthController::class, 'logout'])->middleware('auth:sanctum');
-Route::get('/me', [AuthController::class, 'me'])->middleware('auth:sanctum');
-
-/*
-|--------------------------------------------------------------------------
-| COMPANY SETUP ROUTES (NO company.access HERE)
-|--------------------------------------------------------------------------
-*/
-
-// CREATE COMPANY — only super-admin can create new companies
-Route::post('/companies', [CompanyController::class, 'store'])
-    ->middleware(['auth:sanctum', 'permission:companies.manage,api']);
-
-// SELECT ACTIVE COMPANY — any authenticated user
-Route::post('/companies/select', [CompanyController::class, 'select'])
-    ->middleware('auth:sanctum');
-
-/*
-|--------------------------------------------------------------------------
-| USER MANAGEMENT (no company.access — admins manage users across companies)
-|--------------------------------------------------------------------------
-| Company/role scoping is enforced inside UserController:
-| - super-admin: all users, any role below super-admin... (any role)
-| - admin: own-company users only, roles below admin only
-*/
 Route::middleware('auth:sanctum')->group(function () {
+    Route::get('/me', [AuthController::class, 'me']);
+    Route::post('/logout', [AuthController::class, 'logout']);
+    Route::post('/logout-all', [AuthController::class, 'logoutAll']);
 
-    Route::get('/users', [UserController::class, 'index'])
-        ->middleware('permission:users.view,api');
+    // Companies are intentionally available before an active company is selected.
+    Route::get('/companies', [CompanyController::class, 'index'])->middleware('permission:companies.view,api');
+    Route::post('/companies/select', [CompanyController::class, 'select'])->middleware('permission:companies.switch,api');
+    Route::post('/companies', [CompanyController::class, 'store'])->middleware('permission:companies.create,api');
+    Route::get('/companies/{company}', [CompanyController::class, 'show'])->middleware('permission:companies.view,api');
+    Route::put('/companies/{company}', [CompanyController::class, 'update'])->middleware('permission:companies.manage.settings,api');
+    Route::patch('/companies/{company}/deactivate', [CompanyController::class, 'deactivate'])->middleware('permission:companies.deactivate,api');
 
-    Route::get('/users/assignable-roles', [UserController::class, 'assignableRoles'])
-        ->middleware('permission:users.create,api');
+    // User management is scoped and hierarchy-protected inside UserController.
+    Route::get('/users', [UserController::class, 'index'])->middleware('permission:users.view,api');
+    Route::get('/users/assignable-roles', [UserController::class, 'assignableRoles'])->middleware('permission:roles.assign,api');
+    Route::post('/users', [UserController::class, 'store'])->middleware('permission:users.create,api');
+    Route::put('/users/{id}', [UserController::class, 'update'])->middleware('permission:users.edit,api');
+    Route::delete('/users/{id}', [UserController::class, 'destroy'])->middleware('permission:users.deactivate,api');
+    Route::patch('/users/{id}/restore', [UserController::class, 'restore'])->middleware('permission:users.reactivate,api');
 
-    Route::post('/users', [UserController::class, 'store'])
-        ->middleware('permission:users.create,api');
+    // Tasks may span assigned companies; controller enforces company/user scope.
+    Route::get('/tasks', [TaskController::class, 'index'])->middleware('permission:tasks.view.own,api');
+    Route::get('/tasks/assignable-users', [TaskController::class, 'assignableUsers'])->middleware('permission:tasks.create,api');
+    Route::post('/tasks', [TaskController::class, 'store'])->middleware('permission:tasks.create,api');
+    Route::patch('/tasks/{id}/status', [TaskController::class, 'updateStatus'])->middleware('permission:tasks.update.status,api');
+    Route::delete('/tasks/{id}', [TaskController::class, 'destroy'])->middleware('permission:tasks.delete,api');
 
-    Route::put('/users/{id}', [UserController::class, 'update'])
-        ->middleware('permission:users.edit,api');
+    Route::middleware('company.access')->group(function () {
+        Route::get('/search', SearchController::class);
+        Route::get('/analytics', [AnalyticsController::class, 'index'])->middleware('permission:analytics.view,api');
+        Route::get('/activities', [ActivityController::class, 'index'])->middleware('permission:audit-logs.view,api');
 
-    Route::delete('/users/{id}', [UserController::class, 'destroy'])
-        ->middleware('permission:users.delete,api');
-});
+        Route::get('/clients', [ClientController::class, 'index'])->middleware('permission:clients.view,api');
+        Route::post('/clients', [ClientController::class, 'store'])->middleware('permission:clients.create,api');
+        Route::get('/clients/{id}', [ClientController::class, 'show'])->middleware('permission:clients.view,api');
+        Route::put('/clients/{id}', [ClientController::class, 'update'])->middleware('permission:clients.edit,api');
+        Route::delete('/clients/{id}', [ClientController::class, 'destroy'])->middleware('permission:clients.archive,api');
+        Route::patch('/clients/{id}/restore', [ClientController::class, 'restore'])->middleware('permission:clients.restore,api');
 
-/*
-|--------------------------------------------------------------------------
-| TASK MANAGEMENT (no company.access — employees see own tasks across
-| all their companies; manager list is scoped in the controller)
-|--------------------------------------------------------------------------
-*/
-Route::middleware('auth:sanctum')->group(function () {
+        Route::get('/document-template-categories', [DocumentTemplateController::class, 'categories'])->middleware('permission:templates.view,api');
+        Route::get('/document-templates', [DocumentTemplateController::class, 'index'])->middleware('permission:templates.view,api');
+        Route::post('/document-templates', [DocumentTemplateController::class, 'store'])->middleware('permission:templates.create,api');
+        Route::get('/document-templates/{id}', [DocumentTemplateController::class, 'show'])->middleware('permission:templates.view,api');
+        Route::put('/document-templates/{id}', [DocumentTemplateController::class, 'update'])->middleware('permission:templates.edit,api');
+        Route::get('/document-templates/{id}/versions', [DocumentTemplateController::class, 'versions'])->middleware('permission:templates.view,api');
+        Route::post('/document-templates/{id}/duplicate', [DocumentTemplateController::class, 'duplicate'])->middleware('permission:templates.duplicate,api');
+        Route::delete('/document-templates/{id}', [DocumentTemplateController::class, 'destroy'])->middleware('permission:templates.archive,api');
+        Route::patch('/document-templates/{id}/restore', [DocumentTemplateController::class, 'restore'])->middleware('permission:templates.restore,api');
 
-    // List: managers get active company's tasks, employees get their own.
-    // Everyone has tasks.view.own, so this is the gate for the module.
-    Route::get('/tasks', [TaskController::class, 'index'])
-        ->middleware('permission:tasks.view.own,api');
-
-    // Assignee dropdown data — company members (gated by tasks.create,
-    // not users.view, so office-manager can populate it too)
-    Route::get('/tasks/assignable-users', [TaskController::class, 'assignableUsers'])
-        ->middleware('permission:tasks.create,api');
-
-    // Create/assign — super-admin, admin, hr-manager, office-manager
-    Route::post('/tasks', [TaskController::class, 'store'])
-        ->middleware('permission:tasks.create,api');
-
-    // Status change — everyone (employees limited to own tasks in controller)
-    Route::patch('/tasks/{id}/status', [TaskController::class, 'updateStatus'])
-        ->middleware('permission:tasks.update.status,api');
-
-    // Delete — super-admin, admin
-    Route::delete('/tasks/{id}', [TaskController::class, 'destroy'])
-        ->middleware('permission:tasks.delete,api');
-});
-
-/*
-|--------------------------------------------------------------------------
-| PROTECTED CRM ROUTES (ONLY AFTER COMPANY SELECT)
-|--------------------------------------------------------------------------
-*/
-Route::middleware(['auth:sanctum', 'company.access'])->group(function () {
-
-    /*
-    |--------------------------------------------------------------------------
-    | COMPANIES (VIEW ONLY)
-    |--------------------------------------------------------------------------
-    */
-    Route::get('/companies', [CompanyController::class, 'index']);
-
-    /*
-    |--------------------------------------------------------------------------
-    | CLIENTS
-    |--------------------------------------------------------------------------
-    */
-    Route::get('/clients', [ClientController::class, 'index']);
-
-    Route::post('/clients', [ClientController::class, 'store'])
-        ->middleware('permission:documents.generate,api');
-
-    Route::delete('/clients/{id}', [ClientController::class, 'destroy'])
-        ->middleware('permission:documents.delete,api');
-
-    /*
-    |--------------------------------------------------------------------------
-    | DOCUMENTS
-    |--------------------------------------------------------------------------
-    */
-    Route::get('/documents', [DocumentController::class, 'index'])
-        ->middleware('permission:documents.view,api');
-
-    Route::post('/documents/generate', [DocumentController::class, 'generate'])
-        ->middleware('permission:documents.generate,api');
-
-    Route::get('/documents/download/{id}', [DocumentController::class, 'download'])
-        ->middleware('permission:documents.view,api');
-
-    Route::get('/analytics', [AnalyticsController::class, 'index'])
-        ->middleware('permission:analytics.view,api');
-
-    /*
-    |--------------------------------------------------------------------------
-    | DOCUMENT TEMPLATES
-    |--------------------------------------------------------------------------
-    */
-    Route::get('/document-template-categories', [DocumentTemplateController::class, 'categories'])
-        ->middleware('permission:templates.view,api');
-
-    Route::get('/document-templates', [DocumentTemplateController::class, 'index'])
-        ->middleware('permission:templates.view,api');
-
-    Route::post('/document-templates', [DocumentTemplateController::class, 'store'])
-        ->middleware('permission:templates.create,api');
-
-    Route::post('/document-templates/{id}/generate', [DocumentTemplateController::class, 'generate'])
-        ->middleware('permission:documents.generate,api');
-
+        Route::get('/documents', [DocumentController::class, 'index'])->middleware('permission:documents.view,api');
+        Route::post('/documents/generate', [DocumentController::class, 'generate'])->middleware('permission:documents.generate,api');
+        Route::get('/documents/{id}', [DocumentController::class, 'show'])->middleware('permission:documents.view,api');
+        Route::get('/documents/download/{id}', [DocumentController::class, 'download'])->middleware('permission:documents.download,api');
+        Route::patch('/documents/{id}/approve', [DocumentController::class, 'approve'])->middleware('permission:documents.approve,api');
+        Route::delete('/documents/{id}', [DocumentController::class, 'destroy'])->middleware('permission:documents.archive,api');
+        Route::patch('/documents/{id}/restore', [DocumentController::class, 'restore'])->middleware('permission:documents.restore,api');
+    });
 });

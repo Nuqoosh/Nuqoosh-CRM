@@ -2,36 +2,27 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
-use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\SoftDeletes;
 
-/**
- * Class Client
- * @package App\Models
- */
 class Client extends Model
 {
-    use HasFactory;
-
-    protected $table = 'clients';
+    use HasFactory, SoftDeletes;
 
     protected $fillable = [
-        'company_id',
-        'name',
-        'email',
-        'phone',
-        'address',
-        'tax_number',
-        'notes',
-        'is_active'
+        'company_id', 'created_by', 'name', 'email', 'phone', 'address',
+        'tax_number', 'notes', 'is_active', 'status', 'source', 'tags',
     ];
 
     protected $casts = [
         'is_active' => 'boolean',
+        'tags' => 'array',
         'created_at' => 'datetime',
-        'updated_at' => 'datetime'
+        'updated_at' => 'datetime',
+        'deleted_at' => 'datetime',
     ];
 
     public function company(): BelongsTo
@@ -39,32 +30,32 @@ class Client extends Model
         return $this->belongsTo(Company::class);
     }
 
+    public function creator(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'created_by');
+    }
+
     public function documents(): HasMany
     {
         return $this->hasMany(Document::class);
     }
 
-    public function scopeActive($query)
-    {
-        return $query->where('is_active', true);
-    }
-
-    public function scopeForCompany($query, $companyId)
+    public function scopeForCompany($query, int $companyId)
     {
         return $query->where('company_id', $companyId);
     }
 
-    public function scopeSearch($query, $search)
+    public function scopeSearch($query, ?string $search)
     {
-        return $query->where(function($q) use ($search) {
-            $q->where('name', 'like', "%{$search}%")
-              ->orWhere('email', 'like', "%{$search}%")
-              ->orWhere('phone', 'like', "%{$search}%");
-        });
-    }
+        if (!$search) {
+            return $query;
+        }
 
-    public function getDisplayNameAttribute(): string
-    {
-        return $this->email ? "{$this->name} ({$this->email})" : $this->name;
+        return $query->where(function ($q) use ($search) {
+            $q->where('name', 'like', "%{$search}%")
+                ->orWhere('email', 'like', "%{$search}%")
+                ->orWhere('phone', 'like', "%{$search}%")
+                ->orWhere('tax_number', 'like', "%{$search}%");
+        });
     }
 }
