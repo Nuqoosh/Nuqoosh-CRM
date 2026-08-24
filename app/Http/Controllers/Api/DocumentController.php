@@ -26,6 +26,15 @@ class DocumentController extends ApiController
             ->forCompany($companyId)
             ->with(['client:id,name,email', 'template:id,name,category,sub_category', 'creator:id,name', 'approver:id,name'])
             ->when(!$request->user()->can('documents.view.company'), fn ($q) => $q->where('created_by', $request->user()->id))
+            ->when(!$request->user()->can('contracts.view'), function ($q) {
+                $q->where(function ($doc) {
+                    $doc->whereNull('document_type')->orWhere('document_type', '!=', 'contract');
+                })->whereDoesntHave('template', function ($template) {
+                    $template->whereRaw("LOWER(COALESCE(category,'')) LIKE '%contract%'")
+                        ->orWhereRaw("LOWER(COALESCE(category,'')) IN ('nda','mnda')")
+                        ->orWhereRaw("LOWER(COALESCE(type,'')) LIKE '%contract%'");
+                });
+            })
             ->when($request->filled('status'), fn ($q) => $q->where('status', $request->string('status')))
             ->when($request->filled('client_id'), fn ($q) => $q->where('client_id', $request->integer('client_id')))
             ->when($request->filled('search'), function ($q) use ($request) {
@@ -61,6 +70,10 @@ class DocumentController extends ApiController
             'contract_date' => ['nullable', 'date'],
             'delivery_date' => ['nullable', 'date', 'after_or_equal:contract_date'],
             'language' => ['nullable', Rule::in(['en', 'ar'])],
+            'document_type' => ['nullable', Rule::in(['document', 'contract'])],
+            'title' => ['nullable', 'string', 'max:255'],
+            'effective_from' => ['nullable', 'date'],
+            'effective_until' => ['nullable', 'date', 'after_or_equal:effective_from'],
             'preview' => ['nullable', 'boolean'],
         ]);
 
@@ -70,6 +83,11 @@ class DocumentController extends ApiController
         $template = DocumentTemplate::forCompany($companyId)->published()->find($validated['template_id']);
         if (!$client || !$template) {
             return $this->failure('The selected client or published template is not available in the active company.', 422);
+        }
+
+        $isContract = ($validated['document_type'] ?? null) === 'contract' || $this->isContractTemplate($template);
+        if ($isContract && !$request->user()->can('contracts.create')) {
+            return $this->failure('You are not authorized to create contracts.', 403);
         }
 
         if ($request->boolean('preview')) {
@@ -82,7 +100,7 @@ class DocumentController extends ApiController
 
         // Lock one company row while allocating the sequence. This prevents two
         // simultaneous requests from receiving the same contract number.
-        $document = DB::transaction(function () use ($request, $validated, $companyId, $client, $template) {
+        $document = DB::transaction(function () use ($request, $validated, $companyId, $client, $template, $isContract) {
             $lockedCompany = Company::whereKey($companyId)->lockForUpdate()->firstOrFail();
             $contractNumber = $this->nextContractNumber($lockedCompany, $template);
             $content = $this->renderDocumentContent($request, $validated, $lockedCompany, $client, $template, $contractNumber);
@@ -96,6 +114,10 @@ class DocumentController extends ApiController
                 'amount' => $validated['amount'],
                 'created_by' => $request->user()->id,
                 'status' => Document::STATUS_GENERATED,
+                'document_type' => $isContract ? 'contract' : 'document',
+                'title' => $validated['title'] ?? $template->name,
+                'effective_from' => $validated['effective_from'] ?? ($validated['contract_date'] ?? null),
+                'effective_until' => $validated['effective_until'] ?? ($validated['delivery_date'] ?? null),
             ]);
 
             $pdf = Pdf::loadView('pdf.document', [
@@ -182,7 +204,23 @@ class DocumentController extends ApiController
         if (!$request->user()->can('documents.view.company')) {
             $query->where('created_by', $request->user()->id);
         }
-        return $query->find($id);
+        $document = $query->with('template:id,name,type,category,sub_category')->find($id);
+        if ($document && $this->isContractDocument($document) && !$request->user()->can('contracts.view')) {
+            return null;
+        }
+        return $document;
+    }
+
+    private function isContractTemplate(DocumentTemplate $template): bool
+    {
+        $category = strtolower((string) $template->category);
+        $type = strtolower((string) $template->type);
+        return str_contains($category, 'contract') || in_array($category, ['nda', 'mnda'], true) || str_contains($type, 'contract');
+    }
+
+    private function isContractDocument(Document $document): bool
+    {
+        return $document->document_type === 'contract' || ($document->template && $this->isContractTemplate($document->template));
     }
 
     private function nextContractNumber(Company $company, DocumentTemplate $template): string

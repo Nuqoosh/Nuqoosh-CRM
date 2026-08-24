@@ -38,6 +38,10 @@ class Company extends Model
     public function templates(): HasMany { return $this->hasMany(DocumentTemplate::class); }
     public function documents(): HasMany { return $this->hasMany(Document::class); }
     public function tasks(): HasMany { return $this->hasMany(Task::class); }
+    public function projects(): HasMany { return $this->hasMany(Project::class); }
+    public function meetings(): HasMany { return $this->hasMany(Meeting::class); }
+    public function followUps(): HasMany { return $this->hasMany(FollowUp::class); }
+    public function customerRequests(): HasMany { return $this->hasMany(CustomerRequest::class); }
 
     public function getLogoUrlAttribute(): ?string
     {

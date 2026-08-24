@@ -19,7 +19,8 @@ class User extends Authenticatable
     protected $guard_name = 'api';
 
     protected $fillable = [
-        'name', 'email', 'password', 'active_company_id', 'is_active', 'last_login_at',
+        'name', 'email', 'phone', 'designation', 'department', 'avatar_path',
+        'password', 'active_company_id', 'is_active', 'last_login_at',
     ];
 
     protected $hidden = ['password', 'remember_token'];
@@ -27,36 +28,28 @@ class User extends Authenticatable
     protected function casts(): array
     {
         return [
-            'email_verified_at' => 'datetime',
-            'password' => 'hashed',
-            'active_company_id' => 'integer',
-            'is_active' => 'boolean',
-            'last_login_at' => 'datetime',
-            'deleted_at' => 'datetime',
+            'email_verified_at' => 'datetime', 'password' => 'hashed',
+            'active_company_id' => 'integer', 'is_active' => 'boolean',
+            'last_login_at' => 'datetime', 'deleted_at' => 'datetime',
         ];
     }
 
     public function companies(): BelongsToMany
     {
-        return $this->belongsToMany(Company::class, 'company_user')
-            ->withPivot('role')
-            ->withTimestamps();
+        return $this->belongsToMany(Company::class, 'company_user')->withPivot('role')->withTimestamps();
     }
 
-    public function activeCompany(): BelongsTo
+    public function activeCompany(): BelongsTo { return $this->belongsTo(Company::class, 'active_company_id'); }
+    public function documents(): HasMany { return $this->hasMany(Document::class, 'created_by'); }
+    public function assignedTasks(): HasMany { return $this->hasMany(Task::class, 'assigned_to'); }
+    public function managedProjects(): HasMany { return $this->hasMany(Project::class, 'project_manager_id'); }
+    public function projectMemberships(): BelongsToMany
     {
-        return $this->belongsTo(Company::class, 'active_company_id');
+        return $this->belongsToMany(Project::class, 'project_user')
+            ->withPivot(['project_role', 'can_manage', 'joined_at'])->withTimestamps();
     }
-
-    public function documents(): HasMany
-    {
-        return $this->hasMany(Document::class, 'created_by');
-    }
-
-    public function assignedTasks(): HasMany
-    {
-        return $this->hasMany(Task::class, 'assigned_to');
-    }
+    public function assignedFollowUps(): HasMany { return $this->hasMany(FollowUp::class, 'assigned_to'); }
+    public function crmNotifications(): HasMany { return $this->hasMany(CrmNotification::class); }
 
     public function belongsToCompany(int $companyId): bool
     {
@@ -68,15 +61,27 @@ class User extends Authenticatable
         return $this->companies()->where('companies.id', $companyId)->first()?->pivot?->role;
     }
 
+    public function isSystemAdministrator(): bool
+    {
+        return $this->hasAnyRole(['system-administrator', 'super-admin']);
+    }
+
     public function isAdmin(): bool
     {
-        return $this->hasAnyRole(['super-admin', 'admin']);
+        return $this->hasAnyRole(['system-administrator', 'super-admin', 'admin']);
+    }
+
+    public function isProjectMember(int $projectId): bool
+    {
+        return $this->managedProjects()->whereKey($projectId)->exists()
+            || $this->projectMemberships()->where('projects.id', $projectId)->exists();
     }
 
     public function canViewCompanyRecords(): bool
     {
         return $this->hasAnyPermission([
             'documents.view.company', 'clients.view.company', 'templates.view',
-        ]) || $this->hasAnyRole(['super-admin', 'admin', 'hr-manager', 'office-manager']);
+            'projects.view.all', 'contracts.view',
+        ]) || $this->isAdmin();
     }
 }

@@ -18,13 +18,15 @@ class Document extends Model
     protected $fillable = [
         'company_id', 'client_id', 'document_template_id', 'content', 'pdf_path',
         'contract_number', 'amount', 'created_by', 'status', 'approved_by',
-        'approved_at', 'archived_at',
+        'approved_at', 'archived_at', 'document_type', 'title', 'effective_from', 'effective_until',
     ];
 
     protected $casts = [
         'amount' => 'decimal:2',
         'approved_at' => 'datetime',
         'archived_at' => 'datetime',
+        'effective_from' => 'date',
+        'effective_until' => 'date',
         'created_at' => 'datetime',
         'updated_at' => 'datetime',
         'deleted_at' => 'datetime',
