@@ -78,6 +78,26 @@ class CrmEmailNotificationServiceTest extends TestCase
         });
     }
 
+    public function test_welcome_email_renders_without_exposing_a_password(): void
+    {
+        $mail = new WelcomeUserMail(
+            userName: 'New Starter',
+            emailAddress: 'starter@example.com',
+            roleName: 'Employee',
+            companyNames: ['Lootah Group'],
+            loginUrl: 'https://crm.example.com/login',
+        );
+
+        $html = $mail->render();
+
+        $this->assertStringContainsString('starter@example.com', $html);
+        $this->assertStringContainsString('Employee', $html);
+        $this->assertStringContainsString('Lootah Group', $html);
+        $this->assertStringContainsString('https://crm.example.com/login', $html);
+        $this->assertStringNotContainsString('password123', $html);
+        $this->assertStringContainsString('password is not included', strtolower($html));
+    }
+
     public function test_invalid_email_address_is_skipped_without_queueing(): void
     {
         $assignee = new User(['name' => 'No Email', 'email' => 'not-an-email']);
