@@ -1,15 +1,15 @@
 <?php
 
-namespace Tests\\Feature;
+namespace Tests\Feature;
 
-use App\\Mail\\TaskAssignedMail;
-use App\\Mail\\WelcomeUserMail;
-use App\\Models\\Company;
-use App\\Models\\Task;
-use App\\Models\\User;
-use App\\Services\\CrmEmailNotificationService;
-use Illuminate\\Support\\Facades\\Mail;
-use Tests\\TestCase;
+use App\Mail\TaskAssignedMail;
+use App\Mail\WelcomeUserMail;
+use App\Models\Company;
+use App\Models\Task;
+use App\Models\User;
+use App\Services\CrmEmailNotificationService;
+use Illuminate\Support\Facades\Mail;
+use Tests\TestCase;
 
 class CrmEmailNotificationServiceTest extends TestCase
 {
