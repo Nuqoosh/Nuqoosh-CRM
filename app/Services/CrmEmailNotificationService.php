@@ -50,7 +50,7 @@ class CrmEmailNotificationService
                 roleName: str($role)->replace('-', ' ')->title()->toString(),
                 companyNames: $companies->pluck('name')->filter()->values()->all(),
                 loginUrl: $this->frontendUrl('/login'),
-            ))->afterCommit();
+            )))->afterCommit();
         } catch (Throwable $exception) {
             Log::warning('Unable to queue new-user welcome email.', [
                 'recipient_user_id' => $user->id,
