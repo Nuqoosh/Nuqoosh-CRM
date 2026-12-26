@@ -1,14 +1,14 @@
 <?php
 
-namespace App\\Services;
+namespace App\Services;
 
-use App\\Mail\\TaskAssignedMail;
-use App\\Mail\\WelcomeUserMail;
-use App\\Models\\Task;
-use App\\Models\\User;
-use Illuminate\\Support\\Collection;
-use Illuminate\\Support\\Facades\\Log;
-use Illuminate\\Support\\Facades\\Mail;
+use App\Mail\TaskAssignedMail;
+use App\Mail\WelcomeUserMail;
+use App\Models\Task;
+use App\Models\User;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
 use Throwable;
 
 class CrmEmailNotificationService
