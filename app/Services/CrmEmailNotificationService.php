@@ -17,9 +17,9 @@ class CrmEmailNotificationService
     {
         if (!$this->hasDeliverableEmail($assignee)) return;
 
-        $task->loadMissing(['company:id,name', 'project:id,name']);
         try {
-            Mail::to($assignee->email)->queue(new TaskAssignedMail(
+            $task->loadMissing(['company:id,name', 'project:id,name']);
+            Mail::to($assignee->email)->queue((new TaskAssignedMail(
                 assigneeName: $assignee->name,
                 taskTitle: $task->title,
                 taskDescription: $task->description,
@@ -29,7 +29,7 @@ class CrmEmailNotificationService
                 dueDate: $task->due_date?->toDateString(),
                 taskUrl: $this->frontendUrl('/tasks'),
                 isReassignment: $isReassignment,
-            ));
+            ))->afterCommit();
         } catch (Throwable $exception) {
             Log::warning('Unable to queue task assignment email.', [
                 'task_id' => $task->id,
@@ -44,13 +44,13 @@ class CrmEmailNotificationService
         if (!$this->hasDeliverableEmail($user)) return;
 
         try {
-            Mail::to($user->email)->queue(new WelcomeUserMail(
+            Mail::to($user->email)->queue((new WelcomeUserMail(
                 userName: $user->name,
                 emailAddress: $user->email,
                 roleName: str($role)->replace('-', ' ')->title()->toString(),
                 companyNames: $companies->pluck('name')->filter()->values()->all(),
                 loginUrl: $this->frontendUrl('/login'),
-            ));
+            ))->afterCommit();
         } catch (Throwable $exception) {
             Log::warning('Unable to queue new-user welcome email.', [
                 'recipient_user_id' => $user->id,
