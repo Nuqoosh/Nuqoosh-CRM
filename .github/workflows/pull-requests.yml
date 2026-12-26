@@ -1,12 +1,39 @@
-name: Pull Requests
+name: Pull Request Validation
 
 on:
-  pull_request_target:
-    types: [opened]
+  push:
+    branches:
+      - 'feature/**'
+  pull_request:
+    branches:
+      - professional-v3
 
 permissions:
-  pull-requests: write
+  contents: read
 
 jobs:
-  uneditable:
-    uses: laravel/.github/.github/workflows/pull-requests.yml@main
+  tests:
+    name: PHP 8.3 Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite
+          coverage: none
+
+      - name: Install Composer dependencies
+        run: composer install --prefer-dist --no-interaction --no-progress
+
+      - name: Configure test environment
+        run: |
+          cp .env.example .env
+          php artisan key:generate
+
+      - name: Run test suite
+        run: php artisan test

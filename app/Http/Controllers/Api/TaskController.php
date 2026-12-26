@@ -9,6 +9,7 @@ use App\Models\TaskComment;
 use App\Models\User;
 use App\Services\ActivityLogger;
 use App\Services\CrmNotificationService;
+use App\Services\CrmEmailNotificationService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
@@ -19,6 +20,7 @@ class TaskController extends ApiController
     public function __construct(
         private readonly ActivityLogger $activities,
         private readonly CrmNotificationService $notifications,
+        private readonly CrmEmailNotificationService $emails,
     ) {}
 
     private function serialize(Task $task): array
@@ -181,6 +183,7 @@ class TaskController extends ApiController
 
         if ($project) $this->recalculateProjectProgress($project->id);
         $this->notifications->send($assignee, 'task.assigned', 'New task assigned', $task->title, '/tasks', ['task_id'=>$task->id,'project_id'=>$task->project_id], $companyId);
+        $this->emails->sendTaskAssignment($assignee, $task, $actor, false);
         $this->activities->log($request,'task.created',"Created task {$task->title}.",$task,[],$task->toArray());
 
         $task->load(['company:id,name','project:id,name,code','assignee:id,name,designation','assigner:id,name'])->loadCount(['comments','attachments']);
@@ -218,6 +221,7 @@ class TaskController extends ApiController
 
         if (isset($validated['assigned_to']) && (int)$validated['assigned_to'] !== (int)$oldAssignee) {
             $this->notifications->send((int)$validated['assigned_to'],'task.assigned','Task reassigned to you',$task->title,'/tasks',['task_id'=>$task->id],(int)$task->company_id);
+            $this->emails->sendTaskAssignment($assignee, $task, $request->user(), true);
         }
         $this->activities->log($request,'task.updated',"Updated task {$task->title}.",$task,$old,$task->fresh()->toArray());
 
