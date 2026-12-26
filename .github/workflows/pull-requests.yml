@@ -1,6 +1,9 @@
 name: Pull Request Validation
 
 on:
+  push:
+    branches:
+      - 'feature/**'
   pull_request:
     branches:
       - professional-v3
