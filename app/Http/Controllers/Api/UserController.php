@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Models\RoleProfile;
 use App\Models\User;
 use App\Services\ActivityLogger;
+use App\Services\CrmEmailNotificationService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Validation\Rule;
@@ -14,7 +15,10 @@ class UserController extends ApiController
 {
     private const GUARD='api';
 
-    public function __construct(private readonly ActivityLogger $activities) {}
+    public function __construct(
+        private readonly ActivityLogger $activities,
+        private readonly CrmEmailNotificationService $emails,
+    ) {}
 
     public function index(Request $request)
     {
@@ -55,6 +59,7 @@ class UserController extends ApiController
         $user=User::create(['name'=>$v['name'],'email'=>$v['email'],'password'=>Hash::make($v['password']),'phone'=>$v['phone']??null,'designation'=>$v['designation']??null,'department'=>$v['department']??null,'active_company_id'=>$v['company_ids'][0],'is_active'=>true]);
         $user->companies()->attach($v['company_ids']);$user->assignRole(Role::findByName($v['role'],self::GUARD));
         $this->activities->log($request,'user.created',"Created user {$user->name}.",$user,[],['role'=>$v['role'],'company_ids'=>$v['company_ids']]);
+        $this->emails->sendWelcome($user, $v['role'], $user->companies()->get(['companies.id','companies.name']));
         return $this->success($this->serialize($user->load(['companies:id,name','roles:id,name'])),'User created successfully.',201);
     }
 
