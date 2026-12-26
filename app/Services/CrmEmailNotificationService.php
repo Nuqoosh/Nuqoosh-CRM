@@ -29,7 +29,7 @@ class CrmEmailNotificationService
                 dueDate: $task->due_date?->toDateString(),
                 taskUrl: $this->frontendUrl('/tasks'),
                 isReassignment: $isReassignment,
-            ))->afterCommit();
+            ))->afterCommit());
         } catch (Throwable $exception) {
             Log::warning('Unable to queue task assignment email.', [
                 'task_id' => $task->id,
